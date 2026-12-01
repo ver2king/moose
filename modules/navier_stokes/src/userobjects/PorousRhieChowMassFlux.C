@@ -359,6 +359,40 @@ PorousRhieChowMassFlux::faceIsBaffle(const FaceInfo & fi) const
 }
 
 RealVectorValue
+PorousRhieChowMassFlux::cellToFaceVector(const FaceInfo & fi, const bool elem_side) const
+{
+  // if (elem_side)
+  //   return fi.faceCentroid() - fi.elemCentroid();
+  // if (!fi.isPeriodic())
+  //   return fi.faceCentroid() - fi.neighborCentroid();
+
+  // // Periodic: use the neighbor's own side on the paired boundary, i.e. the boundary
+  // // side that faces most directly against this face's normal.
+  // const Elem & nb = fi.neighbor();
+  // const Point c = fi.neighborCentroid();
+  // Real best = -std::numeric_limits<Real>::max();
+  // RealVectorValue best_vec;
+  
+  // for (const auto s : nb.side_index_range())
+  // {
+  //   if (!nb.neighbor_ptr(s))
+  //     {
+  //       const RealVectorValue v = nb.side_ptr(s)->vertex_average() - c;
+  //       const Real proj = -(v * fi.normal());
+  //       if (proj > best)
+  //       {
+  //         best = proj;
+  //         best_vec = v;
+  //       }
+  //     }
+  // }
+
+  // return best_vec;
+
+  return fi.faceCentroid() - (elem_side ? fi.elemCentroid() : fi.neighborCentroid());
+}
+
+RealVectorValue
 PorousRhieChowMassFlux::baffleFaceVelocity(const FaceInfo & fi, const bool elem_side) const
 {
   mooseAssert(fi.neighborPtr() && faceIsBaffle(fi), "Baffle face states require a baffle face.");
@@ -373,9 +407,26 @@ PorousRhieChowMassFlux::baffleFaceVelocity(const FaceInfo & fi, const bool elem_
   if (_velocity_gradients.empty())
     return velocity;
 
-  const auto cell_to_face = fi.faceCentroid() - cell_info.centroid();
+  // const auto cell_to_face = fi.faceCentroid() - cell_info.centroid();
+  const auto cell_to_face = cellToFaceVector(fi, elem_side);
+
   for (const auto component : index_range(_vel))
     velocity(component) += _velocity_gradients[component]->gradient(cell_info) * cell_to_face;
+
+  // ---- DEBUG: remove after checking ----
+  // if (fi.isPeriodic())
+  // {
+  //   static std::set<std::pair<dof_id_type, bool>> printed;
+  //   if (printed.insert({fi.id(), elem_side}).second)
+  //     _console << "baffleFaceVelocity: periodic face " << fi.id()
+  //              << (elem_side ? " ELEM side" : " NEIGHBOR side")
+  //              << "  face centroid = " << fi.faceCentroid()
+  //              << "  cell centroid = " << cell_info.centroid()
+  //              << "  |cell_to_face| = " << cell_to_face.norm()
+  //              << "  normal distance = " << cell_to_face * fi.normal()
+  //              << std::endl;
+  // }
+  // // ---- END DEBUG ----
 
   return velocity;
 }
@@ -460,32 +511,45 @@ PorousRhieChowMassFlux::pressureJumpInterfaceData(const FaceInfo & fi,
   }
   
   /// FIXME: The sign of pressure grad compute is somehow incorrect here when we enable fi.isPeriodic()
-  if (fi.isPeriodic())
-      data = NS::FV::pressureJumpInterfaceData(fi.normal(),
-                                           fi.faceCentroid() - elem_info.centroid(),
-                                           fi.faceCentroid() - elem_info.centroid(),
-                                           elem_diffusion,
-                                           neighbor_diffusion,
-                                           elem_gradient,
-                                           neighbor_gradient,
-                                           elem_rho_hbya,
-                                           neighbor_rho_hbya,
-                                           face_area,
-                                           pressureDiffusionUsesNonorthogonalCorrection(),
-                                           getSignedBaffleJump(fi, /*elem_side=*/true));
-  else
-    data = NS::FV::pressureJumpInterfaceData(fi.normal(),
-                                           fi.faceCentroid() - elem_info.centroid(),
-                                           neighbor_info.centroid() - fi.faceCentroid(),
-                                           elem_diffusion,
-                                           neighbor_diffusion,
-                                           elem_gradient,
-                                           neighbor_gradient,
-                                           elem_rho_hbya,
-                                           neighbor_rho_hbya,
-                                           face_area,
-                                           pressureDiffusionUsesNonorthogonalCorrection(),
-                                           getSignedBaffleJump(fi, /*elem_side=*/true));
+  // if (fi.isPeriodic())
+  //     data = NS::FV::pressureJumpInterfaceData(fi.normal(),
+  //                                          fi.faceCentroid() - elem_info.centroid(),
+  //                                          fi.faceCentroid() - elem_info.centroid(),
+  //                                          elem_diffusion,
+  //                                          neighbor_diffusion,
+  //                                          elem_gradient,
+  //                                          neighbor_gradient,
+  //                                          elem_rho_hbya,
+  //                                          neighbor_rho_hbya,
+  //                                          face_area,
+  //                                          pressureDiffusionUsesNonorthogonalCorrection(),
+  //                                          getSignedBaffleJump(fi, /*elem_side=*/true));
+  // else
+  //   data = NS::FV::pressureJumpInterfaceData(fi.normal(),
+  //                                          fi.faceCentroid() - elem_info.centroid(),
+  //                                          neighbor_info.centroid() - fi.faceCentroid(),
+  //                                          elem_diffusion,
+  //                                          neighbor_diffusion,
+  //                                          elem_gradient,
+  //                                          neighbor_gradient,
+  //                                          elem_rho_hbya,
+  //                                          neighbor_rho_hbya,
+  //                                          face_area,
+  //                                          pressureDiffusionUsesNonorthogonalCorrection(),
+  //                                          getSignedBaffleJump(fi, /*elem_side=*/true));
+
+  data = NS::FV::pressureJumpInterfaceData(fi.normal(),
+                                         cellToFaceVector(fi, /*elem_side=*/true),
+                                         -cellToFaceVector(fi, /*elem_side=*/false),
+                                         elem_diffusion,
+                                         neighbor_diffusion,
+                                         elem_gradient,
+                                         neighbor_gradient,
+                                         elem_rho_hbya,
+                                         neighbor_rho_hbya,
+                                         face_area,
+                                         pressureDiffusionUsesNonorthogonalCorrection(),
+                                         getSignedBaffleJump(fi, /*elem_side=*/true));
 
   // if (!data.valid)
   //   _console << "face " << fi.id()
@@ -534,4 +598,5 @@ PorousRhieChowMassFlux::getPressureJumpModel(const FaceInfo & fi) const
   }
 
   return face_model;
+
 }
