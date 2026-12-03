@@ -21,6 +21,7 @@ PeriodicPressureJump::validParams()
       "Provides pressure jumps for periodic BCs to PorousRhieChowMassFlux.");
   params.addParam<std::vector<Real>>(
         "pressure_shifts", {}, "Pressure shift through the periodic BCs. ");
+  params.declareControllable("pressure_shifts");
   params.addRelationshipManager(
       "ElementSideNeighborLayers",
       Moose::RelationshipManagerType::GEOMETRIC | Moose::RelationshipManagerType::ALGEBRAIC |

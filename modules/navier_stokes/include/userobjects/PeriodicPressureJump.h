@@ -37,7 +37,9 @@ public:
 
 private:
   /// Pressure head lost from primary to secondary, one per pair
-  const std::vector<Real> _periodic_heads;
+  const std::vector<Real> &_periodic_heads;
+
+  /// 
 
   ///
   std::unordered_map<BoundaryID, Real> _jump_by_owner_id;
