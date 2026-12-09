@@ -35,12 +35,16 @@ public:
    */
   Real computePressureJump(const FaceInfo & fi, Real face_mass_flux) const override;
 
+  ///
+  const std::vector<Real> & getPressureHeads();
+
 private:
   /// Pressure head lost from primary to secondary, one per pair
-  const std::vector<Real> &_periodic_heads;
+  const std::vector<Real> & _periodic_heads;
 
-  /// 
+  /// Owner boundary ID -> (index into _periodic_heads, sign)
+  std::unordered_map<BoundaryID, std::pair<unsigned int, Real>> _index_sign_by_owner_id;
 
-  ///
-  std::unordered_map<BoundaryID, Real> _jump_by_owner_id;
+  // ///
+  // std::unordered_map<BoundaryID, Real> _jump_by_owner_id;
 };

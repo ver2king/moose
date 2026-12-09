@@ -57,6 +57,9 @@ PIDTransientControl::validParams()
   params.addParam<Real>("minimum_output_value",
                         -std::numeric_limits<Real>::max(),
                         "Can be used to limit the minimum value output by the PID controller.");
+
+  params.addParam<bool>("parameter_is_vector", false, "Whether the PID parameter is a std vector.");
+
   params.addRangeCheckedParam<Real>(
       "maximum_change_rate",
       std::numeric_limits<Real>::max(),
@@ -80,6 +83,7 @@ PIDTransientControl::PIDTransientControl(const InputParameters & parameters)
     _maximum_output_value(getParam<Real>("maximum_output_value")),
     _minimum_output_value(getParam<Real>("minimum_output_value")),
     _maximum_change_rate(getParam<Real>("maximum_change_rate")),
+    _param_is_vector(getParam<bool>("parameter_is_vector")),
     _integral(declareRestartableData<Real>("pid_integral", 0)),
     _integral_old(declareRestartableData<Real>("pid_integral_old", 0)),
     _value(declareRestartableData<Real>("pid_value", 0)),
@@ -131,6 +135,9 @@ PIDTransientControl::execute()
       // not restarted
       if (_app.isRecovering() && !_has_recovered)
         _has_recovered = true;
+      else if (_param_is_vector)
+        // FIXME: Hard-coded 0 index here, design a fix TBD
+        _value = getControllableValue<std::vector<Real>>("parameter")[0];
       // else get the current value of the parameter
       else
         _value = getControllableValue<Real>("parameter");
@@ -186,7 +193,9 @@ PIDTransientControl::execute()
     _value = std::min(std::max(_minimum_output_value, _value), _maximum_output_value);
 
     // Set the new value of the parameter or postprocessor
-    if (isParamValid("parameter"))
+    if (_param_is_vector)
+      setControllableValue<std::vector<Real>>("parameter", {_value});
+    else if (isParamValid("parameter"))
       setControllableValue<Real>("parameter", _value);
     else
       _fe_problem.setPostprocessorValueByName(getParam<std::string>("parameter_pp"), _value);

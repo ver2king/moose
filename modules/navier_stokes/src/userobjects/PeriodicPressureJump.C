@@ -40,15 +40,25 @@ PeriodicPressureJump::PeriodicPressureJump(const InputParameters & params)
 
   mooseInfo("Dimensions of boundary IDs = ", _boundary_ids.size());
   mooseInfo("Dimensions of pressure shifts = ", _periodic_heads.size());
+  // std::cerr << "Add controllable for pressure_shifts ... " << std::endl;
 
-  for (int i = 0 ; i < _periodic_heads.size(); ++i)
-  { 
+  // for (int i = 0 ; i < _periodic_heads.size(); ++i)
+  // { 
+  //   mooseInfo("_periodic_heads[i] = ", _periodic_heads[i]);
+  //   auto ids_it = std::next(_boundary_ids.begin(), 2 * i);
+  //   auto next_ids_it = std::next(_boundary_ids.begin(), 2 * i + 1);
+  //   // owner on primary
+  //   _jump_by_owner_id[*ids_it] = -_periodic_heads[i]; 
+  //   // owner on secondary 
+  //   _jump_by_owner_id[*next_ids_it] = _periodic_heads[i]; 
+  // }
+
+  for (const auto i : index_range(_periodic_heads))
+  {
     auto ids_it = std::next(_boundary_ids.begin(), 2 * i);
     auto next_ids_it = std::next(_boundary_ids.begin(), 2 * i + 1);
-    // owner on primary
-    _jump_by_owner_id[*ids_it] = -_periodic_heads[i]; 
-    // owner on secondary 
-    _jump_by_owner_id[*next_ids_it] = _periodic_heads[i]; 
+    _index_sign_by_owner_id[*ids_it] = {i, -1.0};      // owner on primary
+    _index_sign_by_owner_id[*next_ids_it] = {i, 1.0};  // owner on secondary
   }
 }
 
@@ -68,10 +78,18 @@ PeriodicPressureJump::computePressureJump(const FaceInfo & fi,
 
   Real jump = 0.0;
   unsigned int n_matches = 0;
+  
+  // for (const auto id : _moose_mesh.getBoundaryIDs(owner, owner_side))
+  //   if (const auto it = _jump_by_owner_id.find(id); it != _jump_by_owner_id.end())
+  //   {
+  //     jump += it->second;
+  //     ++n_matches;
+  //   }
+
   for (const auto id : _moose_mesh.getBoundaryIDs(owner, owner_side))
-    if (const auto it = _jump_by_owner_id.find(id); it != _jump_by_owner_id.end())
+    if (const auto it = _index_sign_by_owner_id.find(id); it != _index_sign_by_owner_id.end())
     {
-      jump += it->second;
+      jump += it->second.second * _periodic_heads[it->second.first];
       ++n_matches;
     }
 
@@ -80,4 +98,10 @@ PeriodicPressureJump::computePressureJump(const FaceInfo & fi,
   
   mooseInfo("Total pressure jump (periodic BCs) = ", jump);
   return jump;
+
+}
+
+const std::vector<Real> & PeriodicPressureJump::getPressureHeads()
+{
+  return _periodic_heads;
 }

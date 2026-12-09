@@ -5984,6 +5984,9 @@ FEProblemBase::computeUserObjectsInternal(const ExecFlagType & type, TheWarehous
 void
 FEProblemBase::executeControls(const ExecFlagType & exec_type)
 {
+  /// FIXME: Debug the exec_type, remove later  
+  mooseInfo("Controls executed = ", exec_type);
+
   if (_control_warehouse[exec_type].hasActiveObjects())
   {
     TIME_SECTION("executeControls", 1, "Executing Controls");
@@ -5992,7 +5995,7 @@ FEProblemBase::executeControls(const ExecFlagType & exec_type)
 
     auto controls_wh = _control_warehouse[exec_type];
     // Add all of the dependencies into the resolver and sort them
-    for (const auto & it : controls_wh.getActiveObjects())
+    for (const auto & it : controls_wh.getActiveObjects())    
     {
       // Make sure an item with no dependencies comes out too!
       resolver.addItem(it);
