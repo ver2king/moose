@@ -184,6 +184,7 @@ public:
    * @param translated_centroid  neighbor centroid mapped back onto this side (x_N')
    * @param neighbor_side        side of the neighbor coinciding (after mapping) with this face
    */
+  
   void computePeriodicCoefficients(const ElemInfo * neighbor_info,
                                    const Point & translated_centroid,
                                    unsigned int neighbor_side);
