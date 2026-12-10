@@ -618,16 +618,6 @@ MooseMesh::possiblyRebuildNodeToElemMap()
   _node_to_elem_map.clear();
   _node_to_elem_map_built = false;
   internalNodeToElemMap();
-
-  // Quadrature nodes are not part of the libMesh mesh, so the rebuild above drops the entries
-  // addQuadratureNode() made for them. Restore them: geometric search relies on them to decide
-  // which processor tracks a quadrature node.
-  for (const auto & [elem_id, side_map] : _elem_to_side_to_qp_to_quadrature_nodes)
-    if (getMesh().elem_ptr(elem_id)->active())
-      for (const auto & side_qps : side_map)
-        for (const auto & qp_qnode : side_qps.second)
-          _node_to_elem_map[qp_qnode.second->id()].push_back(elem_id);
-
   return true;
 }
 
@@ -1256,7 +1246,7 @@ MooseMesh::nodeToElemMap()
 const ConstElemRange *
 MooseMesh::getActiveLocalElementRange()
 {
-  return &const_cast<const MeshBase &>(getMesh()).active_local_element_stored_range();
+  return &getMesh().active_local_element_stored_range();
 }
 
 NodeRange *
@@ -1384,17 +1374,11 @@ MooseMesh::isBoundaryFullyExternalToSubdomains(BoundaryID bid,
 {
   mooseAssert(_bnd_elem_range, "Boundary element range is not initialized");
 
-  // On a distributed mesh the boundary element range only holds the local and ghosted sides, so
-  // each process checks the sides of the elements it owns and the answers are combined. The
-  // owner always has the neighbor across the side, while a ghosted element may not. The loop
-  // therefore must not return early: every process has to reach the reduction.
-  bool crosses_subdomains = false;
-
   // Loop over all side elements of the mesh, select those on the boundary
   for (const auto & bnd_elem : *_bnd_elem_range)
   {
     const auto & [elem_ptr, elem_side, elem_bid] = *bnd_elem;
-    if (elem_bid == bid && elem_ptr->processor_id() == processor_id())
+    if (elem_bid == bid)
     {
       // If an element is internal to the group of subdomain, check the neighbor
       if (blk_group.find(elem_ptr->subdomain_id()) != blk_group.end())
@@ -1411,16 +1395,11 @@ MooseMesh::isBoundaryFullyExternalToSubdomains(BoundaryID bid,
         // If the neighbor is also in the group of subdomain,
         // then the boundary cuts the subdomains
         if (blk_group.find(neighbor->subdomain_id()) != blk_group.end())
-        {
-          crosses_subdomains = true;
-          break;
-        }
+          return false;
       }
     }
   }
-
-  comm().max(crosses_subdomains);
-  return !crosses_subdomains;
+  return true;
 }
 
 void
@@ -1428,15 +1407,10 @@ MooseMesh::cacheInfo()
 {
   TIME_SECTION("cacheInfo", 3);
 
-  // Elements can change subdomain after prepare_for_use(), e.g. through an
-  // ElementSubdomainModifier, so refresh the subdomain set that hasSingleSubdomain() and
-  // _block_singletons are built from
-  getMesh().cache_elem_data();
-
   const auto & mesh = getMesh();
 
   ConstElemRange all_elems(mesh.elements_begin(), mesh.elements_end(), 1);
-  CacheInfoThread ci(*this, !hasSingleSubdomain());
+  CacheInfoThread ci(*this);
   Threads::parallel_reduce(all_elems, ci);
 
   ConstElemRange local_elems(
@@ -1444,13 +1418,7 @@ MooseMesh::cacheInfo()
   CacheSubdomainInfoThread csi(*this);
   Threads::parallel_reduce(local_elems, csi);
 
-  _node_block = std::move(ci._node_block);
-  _interface_node_blocks = std::move(ci._interface_node_blocks);
-
-  _block_singletons.clear();
-  for (const auto blk_id : mesh.get_mesh_subdomains())
-    _block_singletons.emplace(blk_id, std::set<SubdomainID>{blk_id});
-
+  _block_node_list = std::move(ci._block_node_list);
   _higher_d_elem_side_to_lower_d_elem = std::move(ci._higher_d_elem_side_to_lower_d_elem);
   _lower_d_elem_to_higher_d_elem_side = std::move(ci._lower_d_elem_to_higher_d_elem_side);
   _lower_d_interior_blocks = std::move(ci._lower_d_interior_blocks);
@@ -1478,21 +1446,9 @@ MooseMesh::cacheInfo()
 const std::set<SubdomainID> &
 MooseMesh::getNodeBlockIds(const Node & node) const
 {
-  // cacheInfo() records nothing in this case, and every node belongs to the mesh's only subdomain
-  if (hasSingleSubdomain())
-  {
-    if (!getMesh().query_node_ptr(node.id()))
-      mooseError("Unable to find node: ", node.id(), " in any block list.");
-    return getMesh().get_mesh_subdomains();
-  }
+  auto it = _block_node_list.find(node.id());
 
-  // Away from an interface, which is almost every node, this is the only lookup needed
-  if (const auto it = _node_block.find(node.id()); it != _node_block.end())
-    return libmesh_map_find(_block_singletons, it->second);
-
-  const auto it = _interface_node_blocks.find(node.id());
-
-  if (it == _interface_node_blocks.end())
+  if (it == _block_node_list.end())
     mooseError("Unable to find node: ", node.id(), " in any block list.");
 
   return it->second;
@@ -3482,31 +3438,6 @@ MooseMesh::ghostGhostedBoundaries()
     }
   }
 
-  // Surface elements on a ghosted nodeset are their own faces on that boundary. A mesh with a
-  // single element dimension has no surface elements
-  std::vector<BoundaryID> ghosted_nodesets;
-  if (!mesh.preparation().has_cached_elem_data || mesh.elem_dimensions().size() > 1)
-    for (const auto bc_id : _ghosted_boundaries)
-      if (!_mesh_sideset_ids.count(bc_id))
-        ghosted_nodesets.push_back(bc_id);
-  if (!ghosted_nodesets.empty())
-  {
-    const auto mesh_dim = dimension();
-    for (const auto & elem : mesh.active_local_element_ptr_range())
-    {
-      if (elem->dim() + 1u != mesh_dim || elem->interior_parent())
-        continue;
-      for (const auto bc_id : ghosted_nodesets)
-        if (isSurfaceElemOnNodeset(*elem, bc_id))
-        {
-          boundary_elems_to_ghost.insert(elem);
-          for (auto & node : elem->node_ref_range())
-            connected_nodes_to_ghost.insert(&node);
-          break;
-        }
-    }
-  }
-
   // We really do want to store this by value instead of by reference
   const auto prior_ghost_elems = mesh.extra_ghost_elems();
 
@@ -3721,19 +3652,6 @@ MooseMesh::isBoundaryNode(dof_id_type node_id, BoundaryID bnd_id) const
 }
 
 bool
-MooseMesh::isSurfaceElemOnNodeset(const Elem & elem, const BoundaryID bnd_id) const
-{
-  if (elem.dim() == 0 || elem.dim() + 1u != dimension() || elem.interior_parent() ||
-      _mesh_sideset_ids.count(bnd_id))
-    return false;
-  const auto & binfo = getMesh().get_boundary_info();
-  for (const auto & node : elem.node_ref_range())
-    if (!binfo.has_boundary_id(&node, bnd_id))
-      return false;
-  return true;
-}
-
-bool
 MooseMesh::isBoundaryElem(dof_id_type elem_id) const
 {
   bool found_elem = false;
@@ -3885,6 +3803,120 @@ MooseMesh::getPointLocator() const
   return getMesh().sub_point_locator();
 }
 
+bool MooseMesh::hasPeriodicBoundaries() const
+{
+  const libMesh::PeriodicBoundaries * pbs = nullptr;
+  {
+    auto & fep = _app.feProblem();
+    for (const auto i : make_range(fep.numSolverSystems()))
+    {
+      const auto * const p = fep.getSolverSystem(i).dofMap().get_periodic_boundaries();
+      if (!p || p->empty())
+        continue;
+      if (pbs && pbs != p)
+        mooseError("FV periodic boundaries must be identical across solver systems. ");
+      pbs = p;
+    }
+  }
+  if (pbs) { mooseInfo("Periodic BCs detected. "); return true; }
+  else { return false; };
+}
+
+const libMesh::PeriodicBoundaries * MooseMesh::getPeriodicBoundaries() const
+{ 
+  const libMesh::PeriodicBoundaries * pbs = nullptr;
+  auto & fep = _app.feProblem();
+  for (const auto i : make_range(fep.numSolverSystems()))
+  {
+    const auto * const p = fep.getSolverSystem(i).dofMap().get_periodic_boundaries();
+    if (!p || p->empty())
+      continue;
+    if (pbs && pbs != p)
+      mooseError("FV periodic boundaries must be identical across solver systems. ");
+    pbs = p;
+  };
+  return pbs;
+}
+
+MooseMesh::PeriodicNeighborInfo
+MooseMesh::findPeriodicNeighbor(const Elem & elem,
+                                const unsigned int side,
+                                const libMesh::PeriodicBoundaries & pbs,
+                                libMesh::PointLocatorBase & point_locator) const
+{
+  PeriodicNeighborInfo out;
+
+  if (elem.neighbor_ptr(side))          // has a real/remote neighbor: not a boundary side
+    return out;
+
+  std::vector<boundary_id_type> bids;
+  getMesh().get_boundary_info().boundary_ids(&elem, side, bids);
+
+  for (const auto bid : bids)
+  {
+    const auto * const pb = pbs.boundary(bid);
+    if (!pb)
+      continue;                                              // not a periodic sideset
+
+    const auto * const inv_pb = pbs.boundary(pb->pairedboundary);   // T^{-1}
+    if (!inv_pb)
+      mooseError("Periodic boundary ", bid, " has no inverse entry; register pairs through "
+                 "DofMap::add_periodic_boundary");
+
+    const Elem * const nb = elem.topological_neighbor(side, getMesh(), point_locator, &pbs);
+
+    if (!nb || nb == libMesh::remote_elem)
+    {
+      if (elem.processor_id() == processor_id())
+        mooseError("Could not find the periodic neighbor of element ", elem.id(), " across side ",
+                   side, " (boundary '", getBoundaryString(bid), "'). On a distributed mesh "
+                   "this means the element across the periodic boundary is not ghosted.");
+      return out;                      
+    }
+    if (!nb->active())
+      mooseError("Element ", elem.id(), " faces a refined element across periodic boundary '",
+                 getBoundaryString(bid), "'; refinement mismatch across periodic boundaries "
+                 "is not supported for finite volume.");
+
+    out.neighbor = nb;
+    out.my_id = bid;
+    out.paired_id = pb->pairedboundary;
+    out.translated_centroid = inv_pb->get_corresponding_pos(nb->vertex_average());
+
+    // Which side of nb is our face? The one tagged paired_id that contains T(x_f).
+    libMesh::ElemSideBuilder side_builder;
+    const Point xf_image = pb->get_corresponding_pos(side_builder(elem, side).vertex_average());
+    for (const auto ns : nb->side_index_range())
+    {
+      if (nb->neighbor_ptr(ns))
+        continue;
+      if (!getMesh().get_boundary_info().has_boundary_id(nb, ns, out.paired_id))
+        continue;
+      if (side_builder(*nb, ns).contains_point(xf_image, libMesh::TOLERANCE))
+      {
+        out.neighbor_side = ns;
+        break;
+      }
+    }
+    if (out.neighbor_side == libMesh::invalid_uint)
+      mooseError("Periodic neighbor ", nb->id(), " of element ", elem.id(), " side ", side,
+                 " has no side on boundary '", getBoundaryString(out.paired_id),
+                 "' containing the image of the face centroid; the periodic surfaces are not "
+                 "conforming under the given transformation.");
+    return out;
+  }
+  return out;
+}
+
+const Elem *
+MooseMesh::periodicNeighbor(const Elem & elem, const unsigned int side) const
+{
+  const FaceInfo * const fi = faceInfo(&elem, side);
+  if (!fi || !fi->isPeriodic())
+    return nullptr;
+  return (&fi->elem() == &elem) ? fi->neighborPtr() : &fi->elem();
+}
+
 void
 MooseMesh::buildFiniteVolumeInfo() const
 {
@@ -3892,7 +3924,7 @@ MooseMesh::buildFiniteVolumeInfo() const
               "This routine has not been implemented for threads. Please query this routine before "
               "a threaded region or contact a MOOSE developer to discuss.");
   _finite_volume_info_dirty = false;
-
+  
   using Keytype = std::pair<const Elem *, unsigned short int>;
 
   // create a map from elem/side --> boundary ids
@@ -3921,6 +3953,31 @@ MooseMesh::buildFiniteVolumeInfo() const
   auto begin = getMesh().active_elements_begin();
   auto end = getMesh().active_elements_end();
 
+  // FIXME: We init the periodic BCs pointers here 
+  const libMesh::PeriodicBoundaries * pbs = nullptr;
+  {
+    auto & fep = _app.feProblem();
+    for (const auto i : make_range(fep.numSolverSystems()))
+    {
+      const auto * const p = fep.getSolverSystem(i).dofMap().get_periodic_boundaries();
+      if (!p || p->empty())
+        { mooseWarning("p.size = 0. "); continue; }
+      if (pbs && pbs != p)
+        mooseError("FV periodic boundaries must be identical across solver systems. ");
+      pbs = p;
+    }
+  }
+    
+  std::unique_ptr<libMesh::PointLocatorBase> point_locator;
+  if (pbs)
+  { 
+    mooseInfo("Total PeriodicBoundaryBase objects = ", pbs->size());
+    point_locator = getPointLocator();
+    point_locator->enable_out_of_mesh_mode();   // return nullptr instead of erroring
+  } else { mooseWarning("libmesh::PeriodicBoundaries remains nullptr, size = 0. "); }
+  // -------------------------------------------------------------------------------------
+
+
   // We prepare a map connecting the Elem* and the corresponding ElemInfo
   // for the active elements.
   _elem_to_elem_info.reserve(nActiveLocalElem());
@@ -3937,12 +3994,21 @@ MooseMesh::buildFiniteVolumeInfo() const
 
   _all_face_info.reserve(num_sides / 2);
   dof_id_type face_index = 0;
+
+
   for (const Elem * elem : as_range(begin, end))
   {
     for (unsigned int side = 0; side < elem->n_sides(); ++side)
     {
       // get the neighbor element
       const Elem * neighbor = elem->neighbor_ptr(side);
+      PeriodicNeighborInfo periodic;
+      
+      if (!neighbor && pbs)
+      {
+        periodic = findPeriodicNeighbor(*elem, side, *pbs, *point_locator);
+        neighbor = periodic.neighbor;
+      }
 
       // Check if the FaceInfo shall belong to the element. If yes,
       // create and initialize the FaceInfo. We need this to ensure that
@@ -3955,9 +4021,9 @@ MooseMesh::buildFiniteVolumeInfo() const
 
         // We construct the faceInfo using the elementinfo and side index
         mooseAssert(elem->default_order() < 4, "Did not expect such high element orders in FV");
+        mooseInfo("Assemble elem with ID = ", elem->id());
         _all_face_info.emplace_back(
             &_elem_to_elem_info[elem->id()], side, face_index++, side_builder);
-
         auto & fi = _all_face_info.back();
 
         // get all the sidesets that this face is contained in and cache them
@@ -3970,6 +4036,9 @@ MooseMesh::buildFiniteVolumeInfo() const
         // cell and use it to compute the weights corresponding to the faceInfo.
         if (!neighbor || neighbor == libMesh::remote_elem)
           fi.computeBoundaryCoefficients();
+        else if (periodic)
+          fi.computePeriodicCoefficients(&_elem_to_elem_info.at(neighbor->id()),
+                                     periodic.translated_centroid, periodic.neighbor_side);
         else
           fi.computeInternalCoefficients(&_elem_to_elem_info[neighbor->id()]);
 
@@ -3983,9 +4052,18 @@ MooseMesh::buildFiniteVolumeInfo() const
           if (rit != side_map.end())
             boundary_ids.insert(rit->second.begin(), rit->second.end());
         }
-      }
-    }
-  }
+
+        if (periodic)
+        {
+          boundary_ids.erase(periodic.my_id);
+          boundary_ids.erase(periodic.paired_id);
+          fi.periodicBoundaryIDs() = {periodic.my_id, periodic.paired_id};
+        }
+      } // end if (elemHasFaceInfo)
+    } // end side loop
+  } // end elem loop
+
+  mooseInfo("Number of FIs found = ", _all_face_info.size());
 
   // Build the local face info and elem_side to face info maps. We need to do this after
   // _all_face_info is finished being constructed because emplace_back invalidates all iterators and
@@ -4003,6 +4081,15 @@ MooseMesh::buildFiniteVolumeInfo() const
 #endif
         _elem_side_to_face_info.emplace(std::make_pair(elem, side), &fi);
     mooseAssert(pair_it.second, "We should be adding unique FaceInfo objects.");
+
+    // Now add periodic BCs here 
+    // FIXME: It seems elem & side data is readily added into FaceInfo if periodic/ 
+    // FIXME: This method is never called, intend to replace 
+    if (fi.isPeriodic())
+    { 
+      mooseInfo("Moose mesh assembles FI with periodic BCs. ");
+      _elem_side_to_face_info.emplace(std::make_pair(fi.neighborPtr(), fi.neighborSideID()), &fi);
+    }
 
     // We will add the faces on processor boundaries to the list of face infos on each
     // associated processor.
@@ -4236,7 +4323,7 @@ MooseMesh::cacheFVElementalDoFs() const
 
 void
 MooseMesh::setupFiniteVolumeMeshData() const
-{
+{ 
   buildFiniteVolumeInfo();
   computeFiniteVolumeCoords();
   cacheFaceInfoVariableOwnership();

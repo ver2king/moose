@@ -686,11 +686,6 @@ public:
 
   /**
    * Return list of blocks to which the given node belongs.
-   *
-   * The node may belong to any element this rank holds, local or ghosted, including the parent
-   * elements that adaptive refinement keeps. Callers that loop over more than this rank's local
-   * nodes rely on this, e.g. MultiApp transfers looping over a parent or child app's mesh, and
-   * MoveNodesToGeometryModifierBase looping over every node of a replicated mesh.
    */
   const std::set<SubdomainID> & getNodeBlockIds(const Node & node) const;
 
@@ -1119,14 +1114,6 @@ public:
    * false otherwise.
    */
   bool isBoundaryNode(dof_id_type node_id, BoundaryID bnd_id) const;
-
-  /**
-   * Returns true if \p elem is a surface element without an interior parent, e.g. of a rigid
-   * surface mesh, and all of its nodes are on the nodeset \p bnd_id, in which case the element is
-   * its own face on that boundary. Always false if \p bnd_id is a sideset, so any contact boundary
-   * may be passed.
-   */
-  bool isSurfaceElemOnNodeset(const Elem & elem, BoundaryID bnd_id) const;
 
   /**
    * Returns true if the requested element is in the list of boundary elements, false otherwise.
@@ -1579,6 +1566,44 @@ public:
    */
   bool possiblyRebuildNodeToElemMap();
 
+/* public:
+  bool _has_periodic_bcs; 
+  // FIXME: variable to determine whether mesh has periodic BCs
+  // it seems in current implemetation this must return const */
+
+public:
+  bool hasPeriodicBoundaries() const;
+  const libMesh::PeriodicBoundaries * getPeriodicBoundaries() const;
+
+public:
+  /// Result of looking across a periodic boundary from (elem, side)
+  struct PeriodicNeighborInfo
+  {
+    const Elem * neighbor = nullptr;                       // N, or nullptr if side isn't periodic
+    unsigned int neighbor_side = libMesh::invalid_uint;    // side of N coinciding with ours
+    Point translated_centroid;                             // x_N' = T^{-1}(x_N)
+    BoundaryID my_id = Moose::INVALID_BOUNDARY_ID;         // our periodic sideset
+    BoundaryID paired_id = Moose::INVALID_BOUNDARY_ID;     // partner sideset
+    explicit operator bool() const { return neighbor != nullptr; }
+  };
+
+  /**
+   * Geometric search for the periodic partner of (elem, side). Setup-time only: uses a point
+   * locator and topological_neighbor(). Returns an empty result if the side carries no
+   * periodic sideset, or if elem is a ghost whose partner is outside our halo. Errors if elem
+   * is local and the partner cannot be found (i.e. it was not ghosted).
+   */
+  PeriodicNeighborInfo findPeriodicNeighbor(const Elem & elem,
+                                            unsigned int side,
+                                            const libMesh::PeriodicBoundaries & pbs,
+                                            libMesh::PointLocatorBase & point_locator) const;
+
+  /**
+   * O(1) lookup of the periodic partner recorded in the FV face data, or nullptr if (elem, side)
+   * is not a periodic face. Valid after setupFiniteVolumeMeshData().
+   */
+  const Elem * periodicNeighbor(const Elem & elem, unsigned int side) const;
+
 protected:
   /**
    * Returns whether this mesh is allowed to read a recovery file.
@@ -1726,27 +1751,8 @@ protected:
       _elem_to_side_to_qp_to_quadrature_nodes;
   std::vector<BndNode> _extra_bnd_nodes;
 
-  /**
-   * Whether the elements of the mesh all have the same subdomain, according to the subdomain set
-   * that libMesh caches, which cacheInfo() refreshes. In that case cacheInfo() skips filling
-   * _node_block and _interface_node_blocks, and getNodeBlockIds() returns that set for every node.
-   */
-  bool hasSingleSubdomain() const { return getMesh().get_mesh_subdomains().size() == 1; }
-
-  /// The subdomain of the elements incident on a node, for the nodes whose incident elements all
-  /// agree, which is every node away from a subdomain interface. Left empty when
-  /// hasSingleSubdomain().
-  std::unordered_map<dof_id_type, SubdomainID> _node_block;
-
-  /// The full subdomain set of the nodes whose incident elements disagree, that is the nodes on a
-  /// subdomain interface. Interface nodes are typically a small fraction of the mesh, so storing a
-  /// set for each of them costs little.
-  std::unordered_map<dof_id_type, std::set<SubdomainID>> _interface_node_blocks;
-
-  /// For each subdomain, a std::set containing just that subdomain ID, e.g. {3} for subdomain 3.
-  /// getNodeBlockIds() returns a set reference, so for a node in _node_block, which stores only a
-  /// SubdomainID, it returns the stored set for that subdomain.
-  std::unordered_map<SubdomainID, std::set<SubdomainID>> _block_singletons;
+  /// list of nodes that belongs to a specified block (domain)
+  std::map<dof_id_type, std::set<SubdomainID>> _block_node_list;
 
   /// list of nodes that belongs to a specified nodeset: indexing [nodeset_id] -> [array of node ids]
   std::map<boundary_id_type, std::vector<dof_id_type>> _node_set_nodes;
